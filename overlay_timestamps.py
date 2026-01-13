@@ -1,42 +1,17 @@
 """
-Overlay Timestamps on Thermal Video
-Maps metadata from ASC file to video frames and overlays timestamp information
+Overlay Interpolated Timestamps on Thermal Video
+Uses the frame-by-frame timeline CSV with interpolated timestamps for smooth time display
 """
 
 import cv2
 import pandas as pd
-import numpy as np
-from datetime import datetime
 import os
-
-def load_metadata(csv_path):
-    """Load the structured metadata CSV"""
-    df = pd.read_csv(csv_path)
-
-    # Parse GPS time if not already parsed
-    if 'GPS_Time_parsed' in df.columns:
-        df['GPS_Time_parsed'] = pd.to_datetime(df['GPS_Time_parsed'], errors='coerce')
-
-    # Sort by frame number for efficient lookup
-    df = df.sort_values('IR_frameNum').reset_index(drop=True)
-
-    return df
-
-def find_closest_metadata(df, thermal_frame_num):
-    """
-    Find metadata for the closest thermal frame number
-    Uses binary search for efficiency
-    """
-    # Find the closest frame
-    idx = (df['IR_frameNum'] - thermal_frame_num).abs().idxmin()
-    return df.iloc[idx]
+import argparse
 
 def overlay_text_with_background(frame, text, position, font_scale=0.7,
                                   thickness=2, bg_color=(0, 0, 0),
                                   text_color=(255, 255, 255), padding=5):
-    """
-    Draw text with a background rectangle for better visibility
-    """
+    """Draw text with a background rectangle for better visibility"""
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     # Get text size
@@ -56,36 +31,32 @@ def overlay_text_with_background(frame, text, position, font_scale=0.7,
 
     return y + text_height + baseline + padding * 2
 
-def process_video(input_video_path, metadata_csv_path, output_video_path,
-                  thermal_frame_offset=12023, show_preview=False):
+def process_video_v2(input_video_path, timeline_csv_path, output_video_path, show_preview=False):
     """
-    Process video and overlay timestamps from metadata
+    Process video and overlay interpolated timestamps from frame-by-frame timeline
 
     Parameters:
     -----------
     input_video_path : str
         Path to input video file
-    metadata_csv_path : str
-        Path to metadata CSV file
+    timeline_csv_path : str
+        Path to frame-by-frame timeline CSV file
     output_video_path : str
         Path to output video file
-    thermal_frame_offset : int
-        The thermal frame number that corresponds to video frame 0
-        Default: 12023 (first thermal frame in the metadata)
     show_preview : bool
         Whether to show a preview window while processing
     """
 
     print("=" * 80)
-    print("THERMAL VIDEO TIMESTAMP OVERLAY")
+    print("THERMAL VIDEO TIMESTAMP OVERLAY V2")
+    print("(With Interpolated Per-Frame Timestamps)")
     print("=" * 80)
     print()
 
-    # Load metadata
-    print("Loading metadata...")
-    metadata_df = load_metadata(metadata_csv_path)
-    print(f"[OK] Loaded {len(metadata_df)} metadata records")
-    print(f"    Thermal frame range: {metadata_df['IR_frameNum'].min():.0f} to {metadata_df['IR_frameNum'].max():.0f}")
+    # Load timeline
+    print("Loading frame-by-frame timeline...")
+    timeline_df = pd.read_csv(timeline_csv_path)
+    print(f"[OK] Loaded {len(timeline_df)} frame entries")
     print()
 
     # Open input video
@@ -121,17 +92,11 @@ def process_video(input_video_path, metadata_csv_path, output_video_path,
 
     print("[OK] Output video writer initialized")
     print()
-    print(f"Processing {total_frames} frames...")
-    print(f"Using thermal frame offset: {thermal_frame_offset}")
-    print("(Video frame 0 = Thermal frame {})".format(thermal_frame_offset))
+    print(f"Processing {total_frames} frames with interpolated timestamps...")
     print()
 
     # Process frames
     frame_idx = 0
-    frames_with_metadata = 0
-    last_valid_metadata = None
-
-    # Progress tracking
     progress_interval = max(1, total_frames // 20)  # Update progress 20 times
 
     while True:
@@ -140,68 +105,80 @@ def process_video(input_video_path, metadata_csv_path, output_video_path,
         if not ret:
             break
 
-        # Calculate corresponding thermal frame number
-        thermal_frame_num = thermal_frame_offset + frame_idx
+        # Get timeline data for this frame
+        if frame_idx < len(timeline_df):
+            frame_data = timeline_df.iloc[frame_idx]
 
-        # Get metadata for this frame
-        try:
-            metadata = find_closest_metadata(metadata_df, thermal_frame_num)
-            frames_with_metadata += 1
-            last_valid_metadata = metadata
-        except:
-            metadata = last_valid_metadata  # Use last valid metadata if lookup fails
+            # Extract information
+            thermal_frame = frame_data['thermal_frame']
+            interpolated_time = frame_data['interpolated_time_readable'] if pd.notna(frame_data['interpolated_time_readable']) else "N/A"
+            elapsed_time = frame_data['elapsed_time_readable'] if pd.notna(frame_data['elapsed_time_readable']) else "N/A"
+            temp_low = frame_data['IR_ScaleLow'] if pd.notna(frame_data['IR_ScaleLow']) else 0
+            temp_high = frame_data['IR_ScaleHigh'] if pd.notna(frame_data['IR_ScaleHigh']) else 0
+            zoom = frame_data['IR_ZoomPos'] if pd.notna(frame_data['IR_ZoomPos']) else 0
+            gps_tick = frame_data['GPS_tck_interpolated'] if pd.notna(frame_data['GPS_tck_interpolated']) else 0
 
-        # Prepare overlay information
-        if metadata is not None:
-            # Extract key information
-            actual_thermal_frame = metadata['IR_frameNum']
-            gps_time = metadata['GPS_Time'] if pd.notna(metadata['GPS_Time']) else "N/A"
-            gps_tick = metadata['GPS_tck'] if pd.notna(metadata['GPS_tck']) else 0
-            temp_low = metadata['IR_ScaleLow'] if pd.notna(metadata['IR_ScaleLow']) else 0
-            temp_high = metadata['IR_ScaleHigh'] if pd.notna(metadata['IR_ScaleHigh']) else 0
-            zoom = metadata['IR_ZoomPos'] if pd.notna(metadata['IR_ZoomPos']) else 0
+            # Original GPS time if available
+            gps_time_original = frame_data['GPS_Time_original'] if 'GPS_Time_original' in frame_data and pd.notna(frame_data['GPS_Time_original']) else None
 
             # Create overlay text
             y_pos = 30
 
             # Line 1: Frame numbers
-            text1 = f"Video Frame: {frame_idx} | Thermal Frame: {actual_thermal_frame:.0f}"
+            text1 = f"Video Frame: {frame_idx} | Thermal Frame: {thermal_frame:.0f}"
             y_pos = overlay_text_with_background(frame, text1, (10, y_pos),
                                                   font_scale=0.6, thickness=2,
                                                   bg_color=(0, 0, 0), text_color=(255, 255, 0))
 
-            # Line 2: GPS Time
-            text2 = f"Time: {gps_time}"
+            # Line 2: Interpolated timestamp (main display)
+            text2 = f"Time: {interpolated_time}"
             y_pos = overlay_text_with_background(frame, text2, (10, y_pos),
                                                   font_scale=0.6, thickness=2,
                                                   bg_color=(0, 0, 0), text_color=(0, 255, 255))
 
-            # Line 3: Temperature scale
-            text3 = f"Temp Range: {temp_low:.1f} to {temp_high:.1f}"
+            # Line 3: Elapsed time
+            text3 = f"Elapsed: {elapsed_time}"
             y_pos = overlay_text_with_background(frame, text3, (10, y_pos),
                                                   font_scale=0.6, thickness=2,
                                                   bg_color=(0, 0, 0), text_color=(0, 255, 0))
 
-            # Line 4: GPS Tick
-            text4 = f"GPS Tick: {gps_tick:.0f} ms"
+            # Line 4: Temperature scale
+            text4 = f"Temp Range: {temp_low:.1f} to {temp_high:.1f}"
             y_pos = overlay_text_with_background(frame, text4, (10, y_pos),
                                                   font_scale=0.5, thickness=1,
                                                   bg_color=(0, 0, 0), text_color=(200, 200, 200))
 
-            # Line 5: Zoom position
-            text5 = f"Zoom: {zoom:.0f}"
+            # Line 5: GPS Tick and Zoom
+            text5 = f"GPS Tick: {gps_tick:.0f} ms | Zoom: {zoom:.0f}"
             overlay_text_with_background(frame, text5, (10, y_pos),
                                         font_scale=0.5, thickness=1,
                                         bg_color=(0, 0, 0), text_color=(200, 200, 200))
 
-            # Add a timestamp in the corner (bottom right)
-            if gps_time != "N/A":
-                # Just the time part
-                time_only = gps_time.split(',')[1] if ',' in gps_time else gps_time
+            # Add interpolated time in the corner (bottom right) - large format
+            if interpolated_time != "N/A":
+                # Extract just the time part (HH:MM:SS.mmm)
+                if len(interpolated_time.split()) > 1:
+                    time_only = interpolated_time.split()[1]  # Get time part
+                else:
+                    time_only = interpolated_time
+
                 overlay_text_with_background(frame, time_only,
-                                           (width - 250, height - 20),
-                                           font_scale=1.0, thickness=2,
+                                           (width - 300, height - 60),
+                                           font_scale=0.8, thickness=2,
                                            bg_color=(0, 0, 0), text_color=(255, 255, 255))
+
+                # Add elapsed time below it
+                overlay_text_with_background(frame, f"[{elapsed_time}]",
+                                           (width - 300, height - 20),
+                                           font_scale=0.6, thickness=1,
+                                           bg_color=(0, 0, 0), text_color=(150, 255, 150))
+
+            # If there's an original GPS time logged for this frame, show it
+            if gps_time_original:
+                overlay_text_with_background(frame, f"GPS: {gps_time_original}",
+                                           (width - 300, 30),
+                                           font_scale=0.4, thickness=1,
+                                           bg_color=(50, 50, 0), text_color=(255, 255, 0))
 
         # Write frame to output
         out.write(frame)
@@ -241,7 +218,6 @@ def process_video(input_video_path, metadata_csv_path, output_video_path,
     print("PROCESSING COMPLETE!")
     print("=" * 80)
     print(f"Processed frames: {frame_idx}")
-    print(f"Frames with metadata: {frames_with_metadata}")
     print(f"Output saved to: {output_video_path}")
     print()
 
@@ -252,38 +228,61 @@ def process_video(input_video_path, metadata_csv_path, output_video_path,
 
 def main():
     """Main execution"""
+    parser = argparse.ArgumentParser(
+        description='Overlay interpolated timestamps on thermal video',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Example usage:
+  %(prog)s input.mp4 timeline.csv output.mp4
+  %(prog)s input.mp4 timeline.csv output.mp4 --preview
+  %(prog)s input.mp4 frame_by_frame_timeline.csv timestamped.mp4
 
-    # Configuration
-    input_video = r"D:\MBRP\MetaData\test_ir_884.mp4"
-    metadata_csv = r"D:\MBRP\MetaData\analysis_output\metadata_structured.csv"
-    output_video = r"D:\MBRP\MetaData\test_ir_884_timestamped.mp4"
-
-    # Thermal frame offset
-    # This is the thermal frame number that corresponds to video frame 0
-    # Based on the analysis, the first thermal frame is 12023
-    thermal_frame_offset = 12023
-
-    # Show preview window while processing? (Set to False for faster processing)
-    show_preview = False
-
-    # Check if files exist
-    if not os.path.exists(input_video):
-        print(f"[ERROR] Input video not found: {input_video}")
-        return
-
-    if not os.path.exists(metadata_csv):
-        print(f"[ERROR] Metadata CSV not found: {metadata_csv}")
-        print("Please run analyze_thermal_metadata.py first to generate the CSV file.")
-        return
-
-    # Process the video
-    process_video(
-        input_video_path=input_video,
-        metadata_csv_path=metadata_csv,
-        output_video_path=output_video,
-        thermal_frame_offset=thermal_frame_offset,
-        show_preview=show_preview
+Note: The timeline CSV should be generated by create_frame_timeline.py first.
+        """
     )
 
+    parser.add_argument(
+        'input_video',
+        help='Path to input video file'
+    )
+
+    parser.add_argument(
+        'timeline_csv',
+        help='Path to frame-by-frame timeline CSV file'
+    )
+
+    parser.add_argument(
+        'output_video',
+        help='Path to output video file'
+    )
+
+    parser.add_argument(
+        '--preview',
+        action='store_true',
+        help='Show preview window while processing (press Q to quit)'
+    )
+
+    args = parser.parse_args()
+
+    # Check if files exist
+    if not os.path.exists(args.input_video):
+        print(f"[ERROR] Input video not found: {args.input_video}")
+        return 1
+
+    if not os.path.exists(args.timeline_csv):
+        print(f"[ERROR] Timeline CSV not found: {args.timeline_csv}")
+        print("Please run create_frame_timeline.py first to generate the timeline CSV.")
+        return 1
+
+    # Process the video
+    process_video_v2(
+        input_video_path=args.input_video,
+        timeline_csv_path=args.timeline_csv,
+        output_video_path=args.output_video,
+        show_preview=args.preview
+    )
+
+    return 0
+
 if __name__ == "__main__":
-    main()
+    exit(main())

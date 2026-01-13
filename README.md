@@ -1,23 +1,130 @@
 # Thermal Camera Metadata Analysis
 
 ## Overview
-This toolkit analyzes ASC metadata files from thermal camera recordings and links them to video frames.
+This toolkit analyzes ASC metadata files from thermal camera recordings and links them to video frames. All scripts now support command-line arguments for easy configuration and portability.
 
 ## Quick Start
 
-### Running the Analysis
-```bash
-# Activate virtual environment
-cd D:\MBRP\MetaData
-.\venv\Scripts\activate
+### All-in-One Processing (Recommended)
 
-# Run analysis
-python analyze_thermal_metadata.py
+Process everything with a single command:
+```bash
+python process_thermal_video.py video.mp4.asc video.mp4
 ```
 
-Or run directly with:
+This runs the complete pipeline:
+1. Analyzes the ASC metadata file
+2. Creates frame-by-frame timeline with interpolated timestamps
+3. Generates video with timestamp overlays
+
+**Examples:**
 ```bash
-.\venv\Scripts\python.exe analyze_thermal_metadata.py
+# Basic usage - outputs to analysis_output/ directory
+python process_thermal_video.py test_ir_884.mp4.asc test_ir_884.mp4
+
+# Custom output directory
+python process_thermal_video.py video.mp4.asc video.mp4 -o ./my_output
+
+# Custom output video name with preview
+python process_thermal_video.py video.mp4.asc video.mp4 --output-video final.mp4 --preview
+
+# Skip visualization plots for faster processing
+python process_thermal_video.py video.mp4.asc video.mp4 --skip-visualizations
+```
+
+**Options:**
+- `-o, --output-dir`: Directory for analysis files and output video (default: analysis_output)
+- `--output-video`: Custom path for output video (default: saved in output-dir as <input>_timestamped.mp4)
+- `--offset`: Thermal frame offset (auto-detected if not specified)
+- `--preview`: Show preview window during processing
+- `--skip-visualizations`: Skip generating plots (faster)
+
+**Help:**
+```bash
+python process_thermal_video.py --help
+```
+
+---
+
+### Individual Steps (Advanced)
+
+For more control, you can run each step separately:
+
+#### 1. Analyze Metadata
+Extract and analyze thermal camera metadata from ASC files:
+```bash
+python analyze_thermal_metadata.py input.asc [-o output_dir]
+```
+
+**Example:**
+```bash
+python analyze_thermal_metadata.py test_ir_884.mp4.asc
+python analyze_thermal_metadata.py test_ir_884.mp4.asc -o ./my_output
+```
+
+**Help:**
+```bash
+python analyze_thermal_metadata.py --help
+```
+
+### 2. Create Frame Timeline
+Generate a frame-by-frame timeline with interpolated timestamps:
+```bash
+python create_frame_timeline.py metadata_structured.csv -v video.mp4 [-o output.csv]
+```
+
+**Example:**
+```bash
+# Auto-detect video properties
+python create_frame_timeline.py analysis_output/metadata_structured.csv -v test_ir_884.mp4
+
+# Manual frame count
+python create_frame_timeline.py analysis_output/metadata_structured.csv --frames 7498 --offset 12023
+
+# Custom output path
+python create_frame_timeline.py analysis_output/metadata_structured.csv -v video.mp4 -o timeline.csv
+```
+
+**Help:**
+```bash
+python create_frame_timeline.py --help
+```
+
+### 3. Overlay Timestamps on Video
+Add timestamp overlays to your thermal video:
+```bash
+python overlay_timestamps.py input.mp4 timeline.csv output.mp4 [--preview]
+```
+
+**Example:**
+```bash
+python overlay_timestamps.py test_ir_884.mp4 frame_by_frame_timeline.csv output_timestamped.mp4
+python overlay_timestamps.py test_ir_884.mp4 timeline.csv output.mp4 --preview
+```
+
+**Help:**
+```bash
+python overlay_timestamps.py --help
+```
+
+## Complete Workflow Examples
+
+### Easy Way (All-in-One)
+```bash
+# Single command does everything!
+python process_thermal_video.py video.mp4.asc video.mp4
+```
+
+### Advanced Way (Individual Steps)
+```bash
+# Step 1: Analyze the ASC metadata file
+python analyze_thermal_metadata.py video.mp4.asc -o analysis_output
+
+# Step 2: Create frame-by-frame timeline (auto-detect from video)
+python create_frame_timeline.py analysis_output/metadata_structured.csv -v video.mp4 -o analysis_output/timeline.csv
+
+# Step 3: Overlay timestamps on video
+python overlay_timestamps.py video.mp4 analysis_output/timeline.csv video_timestamped.mp4
 ```
 
 ## Output Files
@@ -67,26 +174,46 @@ Or run directly with:
 - **GPS Status**: No GPS fix (indoors or GPS not active)
 - **Camera Position**: Static pan-tilt (7255, 31484)
 
+## Command-Line Options
+
+All scripts support `--help` for detailed usage information:
+
+```bash
+python process_thermal_video.py --help      # All-in-one pipeline
+python analyze_thermal_metadata.py --help   # Step 1: Analyze ASC
+python create_frame_timeline.py --help      # Step 2: Create timeline
+python overlay_timestamps.py --help         # Step 3: Overlay video
+```
+
 ## How to Link Video Frames to Metadata
 
-### Method 1: Direct Frame Lookup
+The toolkit uses a three-step process:
+1. **analyze_thermal_metadata.py** creates `metadata_structured.csv` with metadata indexed by thermal frame
+2. **create_frame_timeline.py** generates `frame_by_frame_timeline.csv` with one row per video frame
+3. **overlay_timestamps.py** uses the timeline to add overlays to your video
+
+### Python API Examples
+
+If you want to work with the data programmatically:
+
+#### Method 1: Direct Frame Lookup
 ```python
 import pandas as pd
 
 # Load the structured CSV
-df = pd.read_csv('analysis_output/metadata_structured.csv')
+df = pd.read_csv('metadata_structured.csv')
 
 # Get metadata for frame 12500
 frame_data = df[df['IR_frameNum'] == 12500]
 print(frame_data)
 ```
 
-### Method 2: Find Closest Frame
+#### Method 2: Find Closest Frame
 ```python
 import pandas as pd
 import numpy as np
 
-df = pd.read_csv('analysis_output/metadata_structured.csv')
+df = pd.read_csv('metadata_structured.csv')
 
 # Find metadata for frame closest to 12500
 target_frame = 12500
@@ -96,22 +223,16 @@ print(f"Closest frame: {closest['IR_frameNum']}")
 print(closest)
 ```
 
-### Method 3: Time-based Lookup
+#### Method 3: Use Frame Timeline
 ```python
 import pandas as pd
 
-df = pd.read_csv('analysis_output/metadata_structured.csv')
-df['GPS_Time_parsed'] = pd.to_datetime(df['GPS_Time_parsed'])
+# Load the frame-by-frame timeline
+timeline = pd.read_csv('frame_by_frame_timeline.csv')
 
-# Get all frames within a time range
-start_time = pd.to_datetime('2025-12-06 00:10:00')
-end_time = pd.to_datetime('2025-12-06 00:11:00')
-
-frames_in_range = df[
-    (df['GPS_Time_parsed'] >= start_time) &
-    (df['GPS_Time_parsed'] <= end_time)
-]
-print(f"Found {len(frames_in_range)} frames in time range")
+# Get metadata for video frame 100
+frame_data = timeline[timeline['video_frame'] == 100]
+print(frame_data[['video_frame', 'thermal_frame', 'interpolated_time_readable']])
 ```
 
 ## Understanding the Parameters
@@ -139,62 +260,43 @@ print(f"Found {len(frames_in_range)} frames in time range")
 - **GPS_SatNum**: Number of GPS satellites (0 in this recording)
 - **GPS_Fix**: GPS fix status (0 = no fix, 1 = 2D fix, 2 = 3D fix)
 
-## Example: Overlay Metadata on Video
+## Key Features
 
-```python
-import cv2
-import pandas as pd
+### All-in-One Processing
+- **process_thermal_video.py**: Single command to run the complete pipeline
+- Automatically chains all three processing steps
+- Auto-detects video properties and thermal frame offset
+- Optional preview mode and configurable output paths
 
-# Load metadata
-df = pd.read_csv('analysis_output/metadata_structured.csv')
+### Improved Accessibility
+- **Command-line Arguments**: All scripts accept arguments - no need to edit code
+- **Auto-detection**: Video properties can be detected automatically
+- **Flexible Paths**: Work with any file paths, not hardcoded locations
+- **Help Documentation**: Use `--help` flag for detailed usage instructions
+- **Better Error Messages**: Clear guidance when files are missing or invalid
+- **Portable**: No hardcoded paths - works on any system
 
-# Open video
-video = cv2.VideoCapture('test_ir_884.mp4')
+### Interpolated Timestamps
+The toolkit uses linear interpolation between GPS timestamps to provide smooth, per-frame timing information even when metadata is logged sporadically.
 
-frame_idx = 0
-first_thermal_frame = df['IR_frameNum'].min()  # 12023
+**How it works:**
+1. **GPS Tick Interpolation**: Linearly interpolates GPS tick values (millisecond counter) between logged frames
+2. **Timestamp Calculation**: Converts interpolated ticks to precise timestamps using a reference point
+3. **Metadata Forward Fill**: Propagates camera settings (zoom, temperature scale) until they change
 
-while video.isOpened():
-    ret, frame = video.read()
-    if not ret:
-        break
+See [INTERPOLATION_LOGIC.md](INTERPOLATION_LOGIC.md) for detailed explanation with examples.
 
-    # Calculate thermal frame number
-    # Assuming video starts at thermal frame 12023
-    thermal_frame_num = first_thermal_frame + frame_idx
-
-    # Get metadata for this frame
-    metadata = df[df['IR_frameNum'] == thermal_frame_num]
-
-    if not metadata.empty:
-        # Extract values
-        gps_time = metadata.iloc[0]['GPS_Time']
-        temp_low = metadata.iloc[0]['IR_ScaleLow']
-        temp_high = metadata.iloc[0]['IR_ScaleHigh']
-
-        # Overlay on frame
-        text = f"Frame: {thermal_frame_num} | Time: {gps_time}"
-        text2 = f"Temp Range: {temp_low:.1f} to {temp_high:.1f}"
-        cv2.putText(frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
-                   0.7, (255, 255, 255), 2)
-        cv2.putText(frame, text2, (10, 60), cv2.FONT_HERSHEY_SIMPLEX,
-                   0.7, (255, 255, 255), 2)
-
-    cv2.imshow('Frame', frame)
-    if cv2.waitKey(25) & 0xFF == ord('q'):
-        break
-
-    frame_idx += 1
-
-video.release()
-cv2.destroyAllWindows()
-```
+### Modular Design
+- Use the all-in-one script for convenience
+- Or run individual steps for more control
+- Import functions from any script for custom workflows
 
 ## Dependencies
 - pandas
 - matplotlib
 - seaborn
 - numpy
+- opencv-python (cv2)
 
 Install with:
 ```bash
@@ -202,7 +304,8 @@ pip install -r requirements.txt
 ```
 
 ## Notes
-- The first thermal frame (12023) may not correspond to video frame 0 - you'll need to determine the offset
+- The thermal frame offset is now auto-detected from metadata (minimum IR_frameNum)
+- Video frame count can be auto-detected using the `--video-file` option
 - Some frames may not have all metadata fields populated
-- GPS appears inactive in this recording (all GPS values are 0)
-- The camera appears to be in a fixed position (constant pan-tilt values)
+- GPS data depends on recording conditions (may be 0 if indoors or GPS inactive)
+- All scripts return proper exit codes (0 for success, 1 for errors)

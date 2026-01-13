@@ -9,6 +9,7 @@ import seaborn as sns
 from datetime import datetime
 import numpy as np
 import os
+import argparse
 
 def parse_asc_file(filepath):
     """
@@ -376,14 +377,43 @@ def create_frame_mapping_report(structured_df, output_dir):
 
 def main():
     """Main execution function"""
+    parser = argparse.ArgumentParser(
+        description='Analyze thermal camera ASC metadata file and generate visualizations',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Example usage:
+  %(prog)s input.asc
+  %(prog)s input.asc -o ./output
+  %(prog)s input.asc --output-dir ./my_results
+        """
+    )
+
+    parser.add_argument(
+        'input_file',
+        help='Path to the ASC metadata file (e.g., video.mp4.asc)'
+    )
+
+    parser.add_argument(
+        '-o', '--output-dir',
+        default='analysis_output',
+        help='Output directory for analysis results (default: analysis_output)'
+    )
+
+    args = parser.parse_args()
+
+    input_file = args.input_file
+    output_dir = args.output_dir
+
     print("=" * 80)
     print("THERMAL CAMERA METADATA ANALYZER")
     print("=" * 80)
     print()
 
-    # Input file
-    input_file = r"D:\MBRP\MetaData\test_ir_884.mp4.asc"
-    output_dir = r"D:\MBRP\MetaData\analysis_output"
+    # Check if input file exists
+    if not os.path.exists(input_file):
+        print(f"[ERROR] Input file not found: {input_file}")
+        print("Please provide a valid ASC metadata file path.")
+        return 1
 
     print(f"Input file: {input_file}")
     print(f"Output directory: {output_dir}\n")
@@ -393,8 +423,12 @@ def main():
 
     # Step 1: Parse the file
     print("Step 1: Parsing ASC file...")
-    data_records = parse_asc_file(input_file)
-    print(f"[OK] Parsed {len(data_records)} data records\n")
+    try:
+        data_records = parse_asc_file(input_file)
+        print(f"[OK] Parsed {len(data_records)} data records\n")
+    except Exception as e:
+        print(f"[ERROR] Failed to parse ASC file: {e}")
+        return 1
 
     # Step 2: Create DataFrames
     print("Step 2: Creating structured DataFrames...")
@@ -442,5 +476,7 @@ def main():
     print("  - 4_zoom_focus_analysis.png")
     print("  - 5_gps_analysis.png")
 
+    return 0
+
 if __name__ == "__main__":
-    main()
+    exit(main())
