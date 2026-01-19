@@ -131,9 +131,14 @@ def create_compact_ir_timeline(metadata_df, total_frames, frame_offset):
 
     metadata_df = metadata_df.sort_values('IR_frameNum').reset_index(drop=True)
 
-    # Interpolate GPS ticks
+    # Map GPS ticks and mark interpolation
     gps_tick_map = metadata_df[['IR_frameNum', 'GPS_tck']].dropna().drop_duplicates(subset=['IR_frameNum'], keep='first')
     timeline = timeline.merge(gps_tick_map, on='IR_frameNum', how='left')
+
+    # Mark which frames have actual ASC data (not interpolated)
+    timeline['is_interpolated'] = timeline['GPS_tck'].isna()
+
+    # Interpolate GPS ticks for frames without data
     timeline['GPS_tck'] = timeline['GPS_tck'].interpolate(method='linear').bfill().ffill()
 
     # Convert to timestamps
@@ -174,9 +179,9 @@ def create_compact_ir_timeline(metadata_df, total_frames, frame_offset):
     }
     timeline.rename(columns=rename_map, inplace=True)
 
-    # Select final columns
-    final_cols = ['video_frame', 'IR_frameNum', 'timestamp', 'elapsed_sec', 'GPS_tck',
-                  'GPS_lat', 'GPS_lon', 'GPS_fix', 'temp_low', 'temp_high',
+    # Select final columns (timestamp stays as datetime, is_interpolated added)
+    final_cols = ['video_frame', 'IR_frameNum', 'timestamp', 'is_interpolated', 'elapsed_sec', 'GPS_tck',
+                  'temp_low', 'temp_high', 'GPS_lat', 'GPS_lon', 'GPS_fix',
                   'zoom', 'focus', 'pan', 'tilt']
 
     return timeline[[col for col in final_cols if col in timeline.columns]]
@@ -194,11 +199,14 @@ def create_compact_vis_timeline(metadata_df, total_frames, video_fps):
     metadata_df = metadata_df.sort_values('GPS_tck').reset_index(drop=True)
     min_gps_tick = metadata_df['GPS_tck'].min()
 
-    # Map video timestamps to GPS ticks
+    # Map video timestamps to GPS ticks (time-based, all frames use calculated ticks)
     timeline['GPS_tck'] = min_gps_tick + (frame_timestamps * 1000)
 
     # Find nearest metadata by GPS tick
     metadata_clean = metadata_df.dropna(subset=['GPS_tck']).drop_duplicates(subset=['GPS_tck'], keep='first')
+
+    # Mark frames with direct metadata match vs interpolated
+    timeline['is_interpolated'] = ~timeline['GPS_tck'].isin(metadata_clean['GPS_tck'])
 
     timeline['GPS_tck_nearest'] = timeline['GPS_tck'].apply(
         lambda x: metadata_clean.iloc[(metadata_clean['GPS_tck'] - x).abs().argsort()[:1]]['GPS_tck'].values[0]
@@ -243,8 +251,8 @@ def create_compact_vis_timeline(metadata_df, total_frames, video_fps):
     }
     timeline.rename(columns=rename_map, inplace=True)
 
-    # Select final columns
-    final_cols = ['video_frame', 'timestamp', 'elapsed_sec', 'GPS_tck',
+    # Select final columns (timestamp stays as datetime, is_interpolated added)
+    final_cols = ['video_frame', 'timestamp', 'is_interpolated', 'elapsed_sec', 'GPS_tck',
                   'GPS_lat', 'GPS_lon', 'GPS_fix', 'zoom', 'focus', 'pan', 'tilt']
 
     timeline = timeline[[col for col in final_cols if col in timeline.columns]]
@@ -260,12 +268,17 @@ def process_single_video(video_info, output_dir, output_format, resume=False):
         'pair_id': video_info.get('pair_id', ''),
         'paired_video': video_info.get('paired_video', ''),
         'status': 'error',
-        'error_msg': ''
+        'error_msg': '',
+        'relative_path': video_info.get('relative_path', '')
     }
 
     try:
-        # Check resume
-        output_base = os.path.join(output_dir, video_info['name'])
+        # Maintain folder structure using relative path
+        rel_path = Path(video_info['relative_path']).parent
+        output_subdir = os.path.join(output_dir, str(rel_path))
+        os.makedirs(output_subdir, exist_ok=True)
+
+        output_base = os.path.join(output_subdir, video_info['name'])
         output_files = []
 
         if 'parquet' in output_format:
@@ -308,10 +321,10 @@ def process_single_video(video_info, output_dir, output_format, resume=False):
             result['error_msg'] = 'Unknown video type'
             return result
 
-        # Extract timing info
+        # Extract timing info with millisecond precision
         if 'timestamp' in timeline.columns:
-            result['start_time'] = str(timeline['timestamp'].iloc[0])
-            result['end_time'] = str(timeline['timestamp'].iloc[-1])
+            result['start_time'] = timeline['timestamp'].iloc[0].strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            result['end_time'] = timeline['timestamp'].iloc[-1].strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
 
         # GPS validation
         if 'GPS_fix' in timeline.columns:
@@ -330,10 +343,15 @@ def process_single_video(video_info, output_dir, output_format, resume=False):
             if fmt == 'parquet':
                 timeline.to_parquet(output_file, index=False)
             elif fmt == 'csv':
-                timeline.to_csv(output_file, index=False)
+                # Format timestamps to millisecond precision (3 decimal places)
+                timeline_csv = timeline.copy()
+                if 'timestamp' in timeline_csv.columns:
+                    timeline_csv['timestamp'] = timeline_csv['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S.%f').str[:-3]
+                timeline_csv.to_csv(output_file, index=False)
 
             file_size_mb = os.path.getsize(output_file) / (1024 * 1024)
-            result['output_file'] = os.path.basename(output_file)
+            # Store relative path from output_dir
+            result['output_file'] = str(Path(output_file).relative_to(output_dir))
             result['file_size_mb'] = file_size_mb
 
         if result['status'] != 'warning':

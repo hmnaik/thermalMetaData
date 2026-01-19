@@ -58,7 +58,7 @@ def parse_asc_metadata(asc_path):
     return df
 
 def create_frame_timeline(metadata_df, total_frames, video_fps):
-    """Create frame-by-frame timeline using TIME-based mapping (not frame numbers)"""
+    """Create compact frame-by-frame timeline using TIME-based mapping (not frame numbers)"""
 
     # Create complete frame range with timestamps
     video_frames = np.arange(0, total_frames)
@@ -74,26 +74,25 @@ def create_frame_timeline(metadata_df, total_frames, video_fps):
     min_gps_tick = metadata_df['GPS_tck'].min()
     max_gps_tick = metadata_df['GPS_tck'].max()
 
-    # Map video timestamps to GPS ticks
-    # Assume video starts at first GPS tick
-    timeline['GPS_tck_video'] = min_gps_tick + (frame_timestamps * 1000)  # Convert to milliseconds
+    # Map video timestamps to GPS ticks (time-based, all frames use interpolated ticks)
+    timeline['GPS_tck'] = min_gps_tick + (frame_timestamps * 1000)  # Convert to milliseconds
 
-    # Interpolate GPS ticks from metadata (for smooth timing)
     # Create a mapping of GPS tick to metadata values
     metadata_df_clean = metadata_df.dropna(subset=['GPS_tck']).drop_duplicates(subset=['GPS_tck'], keep='first')
 
     # For each video frame, find nearest metadata by GPS tick
-    timeline['GPS_tck_nearest'] = timeline['GPS_tck_video'].apply(
+    timeline['GPS_tck_nearest'] = timeline['GPS_tck'].apply(
         lambda x: metadata_df_clean.iloc[(metadata_df_clean['GPS_tck'] - x).abs().argsort()[:1]]['GPS_tck'].values[0]
         if len(metadata_df_clean) > 0 else np.nan
     )
 
+    # Mark frames with direct metadata match vs interpolated
+    # Frames are "not interpolated" only if GPS_tck is very close to actual metadata tick
+    timeline['is_interpolated'] = ~timeline['GPS_tck'].isin(metadata_df_clean['GPS_tck'])
+
     # Merge with metadata based on nearest GPS tick
     metadata_for_merge = metadata_df_clean.rename(columns={'GPS_tck': 'GPS_tck_nearest'})
     timeline = timeline.merge(metadata_for_merge, on='GPS_tck_nearest', how='left')
-
-    # Use interpolated GPS tick for smooth timing
-    timeline['GPS_tck_interpolated'] = timeline['GPS_tck_video']
 
     # Convert GPS ticks to actual timestamps
     time_map = metadata_df[['GPS_Time_dt', 'GPS_tck']].dropna(subset=['GPS_Time_dt', 'GPS_tck'])
@@ -103,31 +102,39 @@ def create_frame_timeline(metadata_df, total_frames, video_fps):
         reference_time = reference_row['GPS_Time_dt']
         reference_tick = reference_row['GPS_tck']
 
-        timeline['timestamp_seconds'] = reference_time.timestamp() + (timeline['GPS_tck_interpolated'] - reference_tick) / 1000.0
-        timeline['timestamp'] = pd.to_datetime(timeline['timestamp_seconds'], unit='s')
-        timeline['timestamp_readable'] = timeline['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S.%f').str[:-3]
+        timestamp_seconds = reference_time.timestamp() + (timeline['GPS_tck'] - reference_tick) / 1000.0
+        timeline['timestamp'] = pd.to_datetime(timestamp_seconds, unit='s')
 
-    # Forward/backward fill metadata fields
-    metadata_fields = ['VIS_ZoomPos', 'VIS_FocusPos', 'PanTilt_Pan', 'PanTilt_Tilt',
-                       'GPS_Lat', 'GPS_Lon', 'GPS_SatNum', 'GPS_Fix']
+        # Calculate elapsed time
+        start_time = timestamp_seconds.iloc[0]
+        timeline['elapsed_sec'] = timestamp_seconds - start_time
 
-    for field in metadata_fields:
-        if field in timeline.columns:
-            timeline[field] = timeline[field].bfill().ffill()
+    # Rename metadata fields to compact names and forward/backward fill
+    metadata_fields = {
+        'VIS_ZoomPos': 'zoom',
+        'VIS_FocusPos': 'focus',
+        'PanTilt_Pan': 'pan',
+        'PanTilt_Tilt': 'tilt',
+        'GPS_Lat': 'GPS_lat',
+        'GPS_Lon': 'GPS_lon',
+        'GPS_Fix': 'GPS_fix'
+    }
 
-    # Calculate elapsed time
-    if 'timestamp_seconds' in timeline.columns:
-        start_time = timeline['timestamp_seconds'].iloc[0]
-        timeline['elapsed_seconds'] = timeline['timestamp_seconds'] - start_time
-        timeline['elapsed_time'] = timeline['elapsed_seconds'].apply(
-            lambda x: f"{int(x//60):02d}:{int(x%60):02d}.{int((x%1)*1000):03d}"
-        )
+    for old_field, new_field in metadata_fields.items():
+        if old_field in timeline.columns:
+            timeline[new_field] = timeline[old_field].bfill().ffill()
+            if old_field != new_field:
+                timeline.drop(columns=[old_field], inplace=True)
 
     # Clean up temporary columns
-    timeline.drop(columns=['GPS_tck_video', 'GPS_tck_nearest', 'frame_timestamp_sec', 'line_number'],
+    timeline.drop(columns=['GPS_tck_nearest', 'frame_timestamp_sec', 'line_number', 'VIS_frameNum', 'GPS_Long', 'GPS_Time', 'GPS_Time_dt', 'GPS_SatNum'],
                   errors='ignore', inplace=True)
 
-    return timeline
+    # Select and order final columns (compact format for VIS)
+    final_cols = ['video_frame', 'timestamp', 'is_interpolated', 'elapsed_sec', 'GPS_tck',
+                  'GPS_lat', 'GPS_lon', 'GPS_fix', 'zoom', 'focus', 'pan', 'tilt']
+
+    return timeline[[col for col in final_cols if col in timeline.columns]]
 
 def overlay_video(input_path, timeline_df, output_path, show_preview=False):
     """Overlay timestamp on video"""
@@ -162,11 +169,13 @@ def overlay_video(input_path, timeline_df, output_path, show_preview=False):
         if frame_idx < len(timeline_df):
             row = timeline_df.iloc[frame_idx]
 
-            # Get metadata
-            timestamp = row.get('timestamp_readable', 'N/A')
-            elapsed = row.get('elapsed_time', 'N/A')
-            zoom = row.get('VIS_ZoomPos', np.nan)
-            focus = row.get('VIS_FocusPos', np.nan)
+            # Get metadata (using new compact column names)
+            timestamp_dt = row.get('timestamp', pd.NaT)
+            timestamp = timestamp_dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3] if pd.notna(timestamp_dt) else 'N/A'
+            elapsed_sec = row.get('elapsed_sec', 0)
+            elapsed = f"{int(elapsed_sec//60):02d}:{int(elapsed_sec%60):02d}.{int((elapsed_sec%1)*1000):03d}" if pd.notna(elapsed_sec) else 'N/A'
+            zoom = row.get('zoom', np.nan)
+            focus = row.get('focus', np.nan)
 
             # Overlay text
             font = cv2.FONT_HERSHEY_SIMPLEX
@@ -284,8 +293,12 @@ def main():
     print("Creating frame timeline (time-based mapping)...")
     timeline_df = create_frame_timeline(metadata_df, total_frames, fps)
 
+    # Save timeline with millisecond-formatted timestamps
     timeline_csv = os.path.join(args.output_dir, 'vis_timeline.csv')
-    timeline_df.to_csv(timeline_csv, index=False)
+    timeline_to_save = timeline_df.copy()
+    if 'timestamp' in timeline_to_save.columns:
+        timeline_to_save['timestamp'] = timeline_to_save['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S.%f').str[:-3]
+    timeline_to_save.to_csv(timeline_csv, index=False)
     print(f"  Saved: {os.path.basename(timeline_csv)} ({len(timeline_df)} frames)")
     print()
 
